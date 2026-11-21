@@ -933,7 +933,7 @@ class _UnifiedReaderPageState extends State<UnifiedReaderPage> {
             tempDir: _tempDir,
             fallbackRatio: _ratioAt(i),
             onLoaded: (r) => _rememberRatio(i, r),
-            enableZoom: false,
+            enableZoom: true,
           ),
         );
       },
@@ -941,97 +941,16 @@ class _UnifiedReaderPageState extends State<UnifiedReaderPage> {
 
     // Listener 常驻（开销很低，只记录指针位置），
     // 但 Transform **只在真正缩放时才套上**：
-    // 常驻 Transform 会让 ListView 失去图层缓存，
-    // 每帧重新光栅化全部可见页 —— 这是滑动掉帧的主因。
-    final viewport = MediaQuery.of(context).size;
-    return Listener(
-      onPointerDown: (e) => _zoomDown(e, viewport),
-      onPointerMove: _zoomMove,
-      onPointerUp: _zoomUp,
-      onPointerCancel: _zoomUp,
-      child: _zoomScale <= 1.001
-          ? list
-          : Transform(
-              alignment: Alignment.topLeft,
-              transform: Matrix4.identity()
-                ..translate(_zoomPan.dx, _zoomPan.dy)
-                ..scale(_zoomScale),
-              child: list,
-            ),
-    );
-  }
-
-  // ---- 整表双指缩放 ----
-  //
-  // 变换 = scale(s) 后 translate(pan)，原点在左上角：
-  // 内容点 c 映射到屏幕 s*c + pan。
-  // 要让焦点下的内容跟随手指：
-  //   pan1 = focal1 - (s1/s0) * (focal0 - pan0)
-  final Map<int, Offset> _zPtrs = {};
-  double _zoomScale = 1;
-  Offset _zoomPan = Offset.zero;
-  double _zoomStartDist = 0;
-  double _zoomStartScale = 1;
-  Offset _zoomStartPan = Offset.zero;
-  Offset _zoomStartFocal = Offset.zero;
-  Size _zoomViewport = Size.zero;
-
-  void _zoomDown(PointerDownEvent e, Size viewport) {
-    _zoomViewport = viewport;
-    _zPtrs[e.pointer] = e.position;
-    if (_zPtrs.length == 2) {
-      final pts = _zPtrs.values.toList();
-      _zoomStartDist = (pts[1] - pts[0]).distance;
-      _zoomStartScale = _zoomScale;
-      _zoomStartPan = _zoomPan;
-      _zoomStartFocal = (pts[0] + pts[1]) / 2;
-      if (!_zooming) setState(() => _zooming = true);
-    }
-  }
-
-  void _zoomMove(PointerMoveEvent e) {
-    if (!_zPtrs.containsKey(e.pointer)) return;
-    _zPtrs[e.pointer] = e.position;
-    if (_zPtrs.length < 2 || _zoomStartDist <= 0) return;
-
-    final pts = _zPtrs.values.toList();
-    final dist = (pts[1] - pts[0]).distance;
-    final focal1 = (pts[0] + pts[1]) / 2;
-
-    final raw = _zoomStartScale * (dist / _zoomStartDist);
-    final s1 = raw.clamp(1.0, 5.0);
-    final ratio = s1 / _zoomStartScale;
-
-    var px = focal1.dx - ratio * (_zoomStartFocal.dx - _zoomStartPan.dx);
-    var py = focal1.dy - ratio * (_zoomStartFocal.dy - _zoomStartPan.dy);
-
-    final w = _zoomViewport.width;
-    final h = _zoomViewport.height;
-    final maxDx = (w * (s1 - 1)).clamp(0.0, double.infinity);
-    final maxDy = (h * (s1 - 1)).clamp(0.0, double.infinity);
-    px = px.clamp(-maxDx, 0.0);
-    py = py.clamp(-maxDy, 0.0);
-
-    setState(() {
-      _zoomScale = s1;
-      _zoomPan = s1 <= 1.001 ? Offset.zero : Offset(px, py);
-    });
-  }
-
-  void _zoomUp(PointerEvent e) {
-    _zPtrs.remove(e.pointer);
-    if (_zPtrs.length < 2) _zoomStartDist = 0;
-    if (_zPtrs.isEmpty) {
-      if (_zoomScale <= 1.02) {
-        setState(() {
-          _zoomScale = 1;
-          _zoomPan = Offset.zero;
-          _zooming = false;
-        });
-      } else {
-        setState(() => _zooming = false);
-      }
-    }
+    // 缩放交给每页各自的 InteractiveViewer，列表本身不套任何变换。
+    //
+    // 之前的"整条列表一起缩放"有两个无法绕开的毛病：
+    // 1) InteractiveViewer/Transform 包的是视口，纵向平移与 ListView
+    //    滚动互相抢夺 —— 放大后要么上下拖不动，要么把整层画面推出
+    //    屏幕，下面的页永远露不出来；
+    // 2) 边界约束会随倍率失控，能拖出左右一大片空白。
+    // 每页独立缩放没有这些问题：未放大时手势透传给列表正常滚动，
+    // 放大后只在本页范围内平移，边界由框架钳制。
+    return list;
   }
 
   bool _probing = false;

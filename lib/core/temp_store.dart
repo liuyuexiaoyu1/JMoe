@@ -79,16 +79,45 @@ class TempStore {
     Uint8List bytes, {
     required String sourceId,
     required String chapterId,
+    bool ready = false,
   }) async {
     try {
       final f = _fileOf(dir, index);
       final enc = ImageCacheManager.encryptBytes(
         bytes,
         _cryptKey(sourceId, chapterId, index),
+        ready: ready,
       );
       await f.writeAsBytes(enc, flush: false);
       _touched[dir] = DateTime.now();
     } catch (_) {}
+  }
+
+  /// 读取时一并返回是否为成品图（已还原）。
+  ///
+  /// 旧版本写入的 TempStore 没有 ready 标记，magic 是未还原格式，
+  /// 只能靠这个返回值区分，否则会对成品图二次还原 —— 满屏撕裂。
+  Future<({Uint8List bytes, bool ready})?> getTagged(
+    String dir,
+    int index, {
+    required String sourceId,
+    required String chapterId,
+  }) async {
+    try {
+      final f = _fileOf(dir, index);
+      if (!f.existsSync()) return null;
+      _touched[dir] = DateTime.now();
+      final raw = await f.readAsBytes();
+      final ready = ImageCacheManager.isReadyFormat(raw);
+      final plain = ImageCacheManager.decryptBytes(
+        raw,
+        _cryptKey(sourceId, chapterId, index),
+      );
+      if (plain == null || plain.isEmpty) return null;
+      return (bytes: plain, ready: ready);
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Uint8List?> get(

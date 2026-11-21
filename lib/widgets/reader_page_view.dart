@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import '../core/app_log.dart';
 import '../core/app_state.dart';
 import '../core/image_cache.dart';
 import '../core/jm_protocol.dart';
@@ -112,37 +112,51 @@ class _ReaderPageViewState extends State<ReaderPageView> {
   Future<void> _start() async {
     if (_started) return;
     _started = true;
+    final sw = Stopwatch()..start();
 
     final tempDir = widget.tempDir;
     if (tempDir != null && tempDir.isNotEmpty) {
-      final bytes = await TempStore.instance.get(
+      final entry = await TempStore.instance.getTagged(
         tempDir,
         widget.ref.index,
         sourceId: widget.source.id,
         chapterId: widget.chapterId,
       );
-      if (bytes != null && bytes.isNotEmpty) {
-        Uint8List tdata = bytes;
-        final tsid = widget.scrambleId;
-        final turi = widget.ref.directUrl ?? widget.ref.resolveUrl ?? '';
-        if (tsid != null &&
-            turi.isNotEmpty &&
-            ImageScrambler.needScramble(widget.scrambleAid, tsid, turi)) {
-          final pk = ImageScrambler.pageKeyFromUrl(turi, widget.ref.index);
-          final seg = ImageScrambler.segments(widget.scrambleAid, pk);
-          final jpg = await ImageWorker.instance.unscrambleToJpeg(
-            bytes: bytes,
-            segments: seg,
-            maxWidth: widget.decodeWidth,
-            quality: 88,
-          );
-          if (jpg != null) tdata = jpg;
+      if (entry != null && entry.bytes.isNotEmpty) {
+        var tdata = entry.bytes;
+        // 只有标记为「未还原」的旧缓存才需要还原；
+        // 新写入的 TempStore 已经是成品图，再还原一次就是撕裂。
+        if (!entry.ready) {
+          final tsid = widget.scrambleId;
+          final turi = widget.ref.directUrl ?? widget.ref.resolveUrl ?? '';
+          if (tsid != null &&
+              turi.isNotEmpty &&
+              ImageScrambler.needScramble(widget.scrambleAid, tsid, turi)) {
+            final pk = ImageScrambler.pageKeyFromUrl(turi, widget.ref.index);
+            final seg = ImageScrambler.segments(widget.scrambleAid, pk);
+            final jpg = await ImageWorker.instance.unscrambleToJpeg(
+              bytes: entry.bytes,
+              segments: seg,
+              maxWidth: widget.decodeWidth,
+              quality: 88,
+            );
+            if (jpg != null) tdata = jpg;
+          }
         }
         final img = await ImageCacheManager.decodeScaled(
           tdata,
           targetWidth: widget.decodeWidth,
         );
-        if (!mounted) return;
+        if (!mounted) {
+          img?.dispose();
+          return;
+        }
+        if (img != null) {
+          // 必须入缓存统一管理：否则这张图无人持有引用，
+          // 既不进 LRU 也不会被 dispose，读得越多泄漏越严重，
+          // 最终表现为画面撕裂 / 错乱。
+          ImageCacheManager.instance.putUi(widget.cacheKey, img);
+        }
         setState(() {
           _image = img;
           _failed = img == null;
@@ -168,41 +182,47 @@ class _ReaderPageViewState extends State<ReaderPageView> {
       return;
     }
 
-    final local = await ImageCacheManager.instance.readDiskTagged(url);
+    final tRead = sw.elapsedMilliseconds;
+    final local = ImageCacheManager.instance.takePrefetched(url) ??
+        await ImageCacheManager.instance.readDiskTagged(url);
+    final tRead2 = sw.elapsedMilliseconds;
     if (local != null && local.bytes.isNotEmpty) {
-      Uint8List data = local.bytes;
+      var data = local.bytes;
+      ui.Image? img;
+      final tDecodeBegin = sw.elapsedMilliseconds;
       if (!local.ready) {
         final sid0 = widget.scrambleId;
         if (sid0 != null &&
             ImageScrambler.needScramble(widget.scrambleAid, sid0, url)) {
+          // GPU 路径：解码时就缩到目标宽度，拼块走 Canvas，
+          // 直接拿到 ui.Image，省掉 JPEG 编解码往返。
           final pk = ImageScrambler.pageKeyFromUrl(url, widget.ref.index);
           final seg = ImageScrambler.segments(widget.scrambleAid, pk);
-          final jpg = await ImageWorker.instance.unscrambleToJpeg(
+          img = await ImageCacheManager.unscrambleImage(
             bytes: local.bytes,
             segments: seg,
-            maxWidth: widget.decodeWidth,
-            quality: 88,
+            targetWidth: widget.decodeWidth ?? 0,
+            // 不回写：toByteData 需要把整张纹理从 GPU 回读到 CPU，
+            // 单页几百毫秒，放在显示路径就是"每页都要多卡一下"。
+            // 回写交给后台迁移任务，见 _migrateLegacyCache。
           );
-          if (jpg != null) {
-            data = jpg;
-            unawaited(
-              ImageCacheManager.instance.persistBytes(
-                url,
-                jpg,
-                overwrite: true,
-                ready: true,
-              ),
-            );
-          }
         }
       }
-      final img = await ImageCacheManager.decodeScaled(
+      img ??= await ImageCacheManager.decodeScaled(
         data,
         targetWidth: widget.decodeWidth,
       );
       if (img != null) {
         ImageCacheManager.instance.putUi(url, img);
         if (!mounted) return;
+        AppLog.instance.log(
+          'PAGE',
+          'idx=${widget.ref.index} total=${sw.elapsedMilliseconds}ms'
+          ' read=${tRead2 - tRead}ms'
+          ' decode=${sw.elapsedMilliseconds - tDecodeBegin}ms'
+          ' ready=${local.ready}'
+          ' size=${img.width}x${img.height}',
+        );
         setState(() {
           _image = img;
           _failed = false;
@@ -349,105 +369,37 @@ class _ReaderPageViewState extends State<ReaderPageView> {
       return AspectRatio(aspectRatio: ratio, child: pic);
     }
 
-    // 纯双指缩放：Listener 自己跟踪多指，不参与手势竞技，
-    // 因此不会和列表滚动/点击互相抢夺。
+    // 每页独立缩放（开源图片查看器的标准做法）。
+    //
+    // 之前试过"整条列表一起缩放"，但它包的是一层视口：
+    // 纵向平移和 ListView 滚动必然互相干扰 —— 纵向要么拖不动，
+    // 要么把整层画面推出屏幕看不到下一页，边界也无法正确约束。
+    //
+    // 每页各自 InteractiveViewer 则没有这些问题：
+    //   * 未放大时手势透传给列表，滚动完全不受影响
+    //   * 放大后在本页范围内自由平移，边界由框架钳制
+    //   * 焦点锚定与回弹是框架实现，手感和系统相册一致
     return AspectRatio(
       aspectRatio: ratio,
-      child: Listener(
-        onPointerDown: _onDown,
-        onPointerMove: _onMove,
-        onPointerUp: _onUp,
-        onPointerCancel: _onUp,
-        child: Transform(
-          transform: _matrix,
-          alignment: Alignment.center,
-          child: pic,
-        ),
+      child: InteractiveViewer(
+        transformationController: _zoomCtrl,
+        minScale: 1,
+        maxScale: 5,
+        boundaryMargin: const EdgeInsets.all(24),
+        onInteractionEnd: _reportZoom,
+        child: pic,
       ),
     );
   }
 
-  // ---- 双指缩放实现 ----
-  final _ptrs = <int, Offset>{};
-  var _matrix = Matrix4.identity();
-  double _startScale = 1;
-  Offset _startFocal = Offset.zero;
-  double _dx = 0;
-  double _dy = 0;
-  bool _zoomNotified = false;
+  final _zoomCtrl = TransformationController();
 
-  void _onDown(PointerDownEvent e) {
-    _ptrs[e.pointer] = e.localPosition;
-    if (_ptrs.length == 2) {
-      final pts = _ptrs.values.toList();
-      _startFocal = (pts[0] + pts[1]) / 2;
-      _startScale = 1;
-    }
+  void _reportZoom(ScaleEndDetails _) {
+    final sc = _zoomCtrl.value.getMaxScaleOnAxis();
+    final nowZoomed = sc > 1.01;
+    if (!nowZoomed) _zoomCtrl.value = Matrix4.identity();
+    widget.onZoomChanged?.call(nowZoomed);
   }
 
-  void _onMove(PointerMoveEvent e) {
-    if (!_ptrs.containsKey(e.pointer)) return;
-    _ptrs[e.pointer] = e.localPosition;
-    if (_ptrs.length < 2) return;
-
-    final pts = _ptrs.values.toList();
-    final p0 = pts[0];
-    final p1 = pts[1];
-    final dist = (p1 - p0).distance;
-    final focal = (p0 + p1) / 2;
-
-    // 用初始距离作为基准
-    final span = _spanFor();
-    final scale = (dist / span).clamp(1.0, 5.0);
-    final pan = focal - _startFocal;
-
-    _dx = pan.dx;
-    _dy = pan.dy;
-    _startScale = scale;
-
-    _matrix = Matrix4.identity()
-      ..translate(_dx, _dy)
-      ..scale(scale);
-
-    if (!_zoomNotified) {
-      _zoomNotified = true;
-      widget.onZoomChanged?.call(true);
-    }
-    setState(() {});
-  }
-
-  double _spanFor() {
-    // 记录首次两指按下时的间距
-    if (_initialSpan <= 0) {
-      final pts = _ptrs.values.toList();
-      if (pts.length >= 2) {
-        _initialSpan = (pts[1] - pts[0]).distance;
-      }
-    }
-    return _initialSpan <= 0 ? 1 : _initialSpan;
-  }
-
-  double _initialSpan = 0;
-
-  void _onUp(PointerEvent e) {
-    _ptrs.remove(e.pointer);
-    if (_ptrs.length < 2) {
-      _initialSpan = 0;
-    }
-    if (_ptrs.isEmpty) {
-      // 回弹：缩放小于 1.02 时归位
-      if (_startScale <= 1.02) {
-        _matrix = Matrix4.identity();
-        _startScale = 1;
-        _dx = 0;
-        _dy = 0;
-        if (_zoomNotified) {
-          _zoomNotified = false;
-          widget.onZoomChanged?.call(false);
-        }
-        setState(() {});
-      }
-    }
-  }
 
 }

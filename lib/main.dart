@@ -17,6 +17,7 @@ import 'core/downloader.dart';
 import 'core/image_cache.dart';
 import 'core/tag_block_store.dart';
 import 'core/custom_tag_store.dart';
+import 'core/ratio_store.dart';
 import 'core/folder_store.dart';
 import 'core/webdav_service.dart';
 import 'core/jm_service.dart';
@@ -111,6 +112,7 @@ void main() async {
   await WebDavService.instance.load();
   await FolderStore.instance.load();
   await CustomTagStore.instance.load();
+  await RatioStore.instance.init();
   await ImageCacheManager.instance.ensureReady();
   SubscriptionChecker.instance.start();
   await ChapterDownloader.restoreFromDisk();

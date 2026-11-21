@@ -38,6 +38,13 @@ class PrefetchController {
     }
   }
 
+  /// 当前滚动方向：-1 向上（看前一页），+1 向下（看后一页），0 静止。
+  int get scrollDir {
+    if (_dir == ScrollDir.forward) return 1;
+    if (_dir == ScrollDir.backward) return -1;
+    return 0;
+  }
+
   void settle() {
     if (_dir == ScrollDir.idle) return;
     _dir = ScrollDir.idle;
@@ -60,7 +67,10 @@ class PrefetchController {
 
   /// 解码并发上限：磁盘读取串行（避免 IO 争抢），
   /// 解码交给多个 worker 并行（充分利用多核）。
-  static const int decodeConcurrency = 3;
+  // 解码只能在主 isolate 跑（instantiateImageCodec 的硬限制），
+  // 并发越高不是越快，而是越多任务抢占同一帧的空隙。
+  // 设 1，让解码严格串行，把帧预算留给滚动本身。
+  static const int decodeConcurrency = 1;
 
   int _decoding = 0;
 
@@ -80,7 +90,7 @@ class PrefetchController {
         final job = _queue.removeFirst();
         // 解码槽位满则等待
         while (_decoding >= decodeConcurrency) {
-          await Future<void>.delayed(const Duration(milliseconds: 8));
+          await Future<void>.delayed(const Duration(milliseconds: 16));
         }
         _decoding++;
         unawaited(

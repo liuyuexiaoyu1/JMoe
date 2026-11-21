@@ -126,7 +126,23 @@ class ChapterCacheManager {
         if (url == null || url.isEmpty) continue;
         final mem = ImageCacheManager.instance.readSync(url);
         if (mem == null) continue;
-        await ImageCacheManager.instance.persistBytes(url, mem);
+        // 这里的 mem 是网络原始字节（未还原），不能直接落盘覆盖：
+        // 之前漏了 ready 标记，会把已还原的成品图替换回打乱图，
+        // 导致每次显示都要重新跑一遍 worker 还原 —— 表现为
+        // "划过去等十几秒，然后一口气出几页"。
+        final sid = task.bundle.scrambleId;
+        final needScramble = sid != null &&
+            ImageScrambler.needScramble(task.bundle.scrambleAid, sid, url);
+        if (needScramble) {
+          // 交给主流程处理，这里不写裸图
+          continue;
+        }
+        await ImageCacheManager.instance.persistBytes(
+          url,
+          mem,
+          overwrite: true,
+          ready: false,
+        );
       }
     } catch (_) {}
   }
@@ -240,6 +256,9 @@ class ChapterCacheManager {
                     sdata,
                     sourceId: task.source.id,
                     chapterId: bundle.chapterId,
+                    // sdata 已在本方法内还原过（见上面的 unscrambleToJpeg），
+                    // 标记为成品，读取时就不再重复还原。
+                    ready: true,
                   );
                 }
               }

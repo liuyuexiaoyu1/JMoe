@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:io';
@@ -11,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'image_worker.dart';
+
 import 'package:pointycastle/api.dart' show KeyParameter, ParametersWithIV;
 import 'package:pointycastle/block/aes.dart';
 import 'package:pointycastle/block/modes/cbc.dart';
@@ -32,7 +34,7 @@ class ImageCacheManager {
 
   final Map<String, Future<Uint8List?>> _inflight = {};
 
-  final List<String> _lru = [];
+  final LinkedHashSet<String> _lru = LinkedHashSet<String>();
 
   final Map<String, int> _bytesSize = {};
 
@@ -42,13 +44,13 @@ class ImageCacheManager {
 
   static const int _maxBytesTotal = 96 * 1024 * 1024;
 
-  static const int _maxUiTotal = 128 * 1024 * 1024;
+  static const int _maxUiTotal = 320 * 1024 * 1024;
 
   /// 是否每次写入即强制落盘。
   /// 离线下载开 true（下载完必须可靠）；边看边缓存用 false（速度优先）。
   bool flushWrites = false;
 
-  static const int _maxUiImages = 200;
+  static const int _maxUiImages = 320;
   static const int _maxBytes = 512;
 
   int _bytesTotal = 0;
@@ -81,35 +83,6 @@ class ImageCacheManager {
 
   static const List<int> _magicReady = [0x4A, 0x4D, 0x43, 0x02];
 
-  static Future<Uint8List?> _encryptBg(
-    Uint8List plain,
-    String url, {
-    bool ready = false,
-  }) async {
-    final r = await ImageWorker.instance.crypt(
-      bytes: plain,
-      key: _keyFor(url),
-      iv: _randomIv(),
-      encrypt: true,
-      ready: ready,
-    );
-    // worker 不可用时退回同步实现，保证功能不丢。
-    return r ?? encryptBytes(plain, url, ready: ready);
-  }
-
-  static Future<Uint8List?> _decryptBg(Uint8List raw, String url) async {
-    if (raw.length < 4 + 16 + 16) return null;
-    final key = _keyFor(url);
-    final r = await ImageWorker.instance.crypt(
-      bytes: raw,
-      key: key,
-      iv: raw.sublist(4, 20),
-      encrypt: false,
-      ready: false,
-    );
-    return r ?? decryptBytes(raw, url);
-  }
-
   static Uint8List encryptBytes(
     Uint8List plain,
     String url, {
@@ -139,6 +112,20 @@ class ImageCacheManager {
       if (raw[i] != _magicReady[i]) return false;
     }
     return true;
+  }
+
+  /// 判断 20 字节头之后是否为明文图片（区分新旧缓存格式）。
+  static bool _isPlain(Uint8List raw) {
+    if (raw.length < 24) return false;
+    final b0 = raw[20];
+    final b1 = raw[21];
+    // JPEG: FF D8
+    if (b0 == 0xFF && b1 == 0xD8) return true;
+    // PNG: 89 50
+    if (b0 == 0x89 && b1 == 0x50) return true;
+    // WebP: 52 49 ("RIFF")
+    if (b0 == 0x52 && b1 == 0x49) return true;
+    return false;
   }
 
   static Uint8List? decryptBytes(Uint8List raw, String url) {
@@ -210,10 +197,13 @@ class ImageCacheManager {
 
   Future<Uint8List?> readDiskOnly(String url) async {
     try {
-      await _ensureDir();
-      final f = _fileFor(url);
-      if (f == null || !f.existsSync()) return null;
-      final plain = decryptBytes(await f.readAsBytes(), url);
+      final d = _dir;
+      if (d == null) return null;
+      final raw = await File('${d.path}/${_keyOf(url)}.jmc').readAsBytes();
+      if (raw.length > 24 && _isPlain(raw)) {
+        return Uint8List.sublistView(raw, 20);
+      }
+      final plain = decryptBytes(raw, url);
       if (plain == null || plain.isEmpty) return null;
       return plain;
     } catch (_) {
@@ -225,16 +215,92 @@ class ImageCacheManager {
     String url,
   ) async {
     try {
-      await _ensureDir();
-      final f = _fileFor(url);
-      if (f == null || !f.existsSync()) return null;
+      // _dir 已在 main 里 ensureReady 过，这里不再 await _ensureDir()：
+      // 那是每页一次的多余异步跳转。
+      final d = _dir;
+      if (d == null) return null;
+      final f = File('${d.path}/${_keyOf(url)}.jmc');
+      // 只做一次 IO：直接读，不存在会抛异常，省掉 existsSync 那次 syscall。
       final raw = await f.readAsBytes();
+      if (raw.length < 20) return null;
       final ready = isReadyFormat(raw);
-      final plain = await _decryptBg(raw, url);
+      // 新格式（明文）：直接切片，零 CPU
+      if (_isPlain(raw)) {
+        return (bytes: Uint8List.sublistView(raw, 20), ready: ready);
+      }
+      // 旧格式（加密）：仍需解密一次以兼容
+      if (raw.length < 36) return null;
+      final plain = decryptBytes(raw, url);
       if (plain == null || plain.isEmpty) return null;
       return (bytes: plain, ready: ready);
     } catch (_) {
       return null;
+    }
+  }
+
+  /// 预读一页的原始字节到内存（不解码）。
+  ///
+  /// 滑动时每页要 读盘(22~43ms) + 解码(25~90ms) 串行完成。
+  /// 提前把字节读进来，解码阶段就只剩纯计算。
+  /// 必须连 ready 标记一起存 —— 丢了它会把未还原的图当成成品
+  /// 直接显示，画面就会撕裂。
+  final Map<String, ({Uint8List bytes, bool ready})> _prefetched = {};
+  final LinkedHashSet<String> _prefetchLru = LinkedHashSet<String>();
+  static const int _maxPrefetchBytes = 12 * 1024 * 1024;
+
+  int _prefetchedSize = 0;
+
+  void _putPrefetched(String url, Uint8List bytes, bool ready) {
+    if (_prefetched.containsKey(url)) return;
+    _prefetched[url] = (bytes: bytes, ready: ready);
+    _prefetchLru.add(url);
+    _prefetchedSize += bytes.length;
+    while (_prefetchedSize > _maxPrefetchBytes && _prefetchLru.isNotEmpty) {
+      final k = _prefetchLru.first;
+      _prefetchLru.remove(k);
+      final v = _prefetched.remove(k);
+      if (v != null) _prefetchedSize -= v.bytes.length;
+    }
+    if (_prefetchedSize < 0) _prefetchedSize = 0;
+  }
+
+  Future<void> prefetchBytes(String url) async {
+    if (url.isEmpty) return;
+    if (_prefetched.containsKey(url)) return;
+    final tagged = await readDiskTagged(url);
+    if (tagged == null || tagged.bytes.isEmpty) return;
+    _putPrefetched(url, tagged.bytes, tagged.ready);
+  }
+
+  /// 取出预读的字节与真实 ready 标记。
+  ({Uint8List bytes, bool ready})? takePrefetched(String url) =>
+      _prefetched[url];
+
+  /// 只读文件前 64KB 解析尺寸，不读整页。
+  ///
+  /// `_probeAllRatios` 会逐页调用；每页读满 300KB 的话，
+  /// 一章 80 页就是 24MB 的无谓 IO，而且和滑动抢带宽。
+  /// JPEG 的 SOF / PNG 的 IHDR 都在文件头部，64KB 足够。
+  /// 新格式缓存是明文，直接读头即可；旧加密格式退回读整页。
+  Future<({int width, int height})?> probeSizeFromFile(String url) async {
+    RandomAccessFile? raf;
+    try {
+      final d = _dir;
+      if (d == null) return null;
+      final f = File('${d.path}/${_keyOf(url)}.jmc');
+      raf = await f.open();
+      final head = await raf.read(20 + 65536);
+      if (head.length < 24) return null;
+      if (_isPlain(head)) {
+        final body = Uint8List.sublistView(head, 20);
+        return await probeSize(body);
+      }
+      // 旧加密格式：无法只解头部（CBC 链式依赖），退回整页
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      await raf?.close();
     }
   }
 
@@ -350,12 +416,14 @@ class ImageCacheManager {
       if (!overwrite && await f.exists() && await f.length() > 0) {
         return true;
       }
-      // AES 逐块运算留在主 isolate 会引起掉帧，交给 worker。
-      final enc = await _encryptBg(bytes, url, ready: ready);
-      if (enc == null) return false;
-      // 每页都强制 fsync 会让离线缓存慢到不可用。
-      // 边看边缓存用 false（速度优先）；离线下载时才打开 flushWrites。
-      await f.writeAsBytes(enc, flush: flushWrites);
+      // 不再 AES 加密。这些是已还原的漫画图，属于公开内容，
+      // 加密只带来纯 CPU 开销：解密 300KB 实测 60~80ms，
+      // 而这段正好落在滑动路径上 —— 是"划一页卡一下"的主因。
+      // 头部保留 magic(4) + 16 字节占位，与旧格式长度对齐。
+      final out = Uint8List(20 + bytes.length);
+      out.setRange(0, 4, ready ? _magicReady : _magic);
+      out.setRange(20, 20 + bytes.length, bytes);
+      await f.writeAsBytes(out, flush: flushWrites);
       return true;
     } catch (e) {
       unawaited(AppLog.instance.log('IMG', 'persist failed $url: $e'));
@@ -389,15 +457,16 @@ class ImageCacheManager {
     while ((_bytesTotal > _maxBytesTotal || _bytesCache.length > _maxBytes) &&
         guard++ < 4096) {
       if (_lru.isEmpty) break;
-      var evictIndex = -1;
-      for (var i = 0; i < _lru.length; i++) {
-        if (!_pinned.contains(_lru[i])) {
-          evictIndex = i;
+      var evictKey = '';
+      for (final k in _lru) {
+        if (!_pinned.contains(k)) {
+          evictKey = k;
           break;
         }
       }
-      if (evictIndex < 0) break;
-      final oldest = _lru.removeAt(evictIndex);
+      if (evictKey.isEmpty) break;
+      final oldest = evictKey;
+      _lru.remove(oldest);
       _bytesCache.remove(oldest);
       final sz = _bytesSize.remove(oldest);
       if (sz != null) _bytesTotal -= sz;
@@ -436,7 +505,7 @@ class ImageCacheManager {
       if (_uiLru.isEmpty) break;
       final oldest = _uiLru.first;
       if (oldest == url) break;
-      _uiLru.removeAt(0);
+      _uiLru.remove(oldest);
       final removed = _uiCache.remove(oldest);
       if (removed == null) continue;
       final s = _uiSize.remove(oldest);
@@ -445,12 +514,13 @@ class ImageCacheManager {
     if (_uiTotal < 0) _uiTotal = 0;
   }
 
-  final List<String> _uiLru = [];
+  final LinkedHashSet<String> _uiLru = LinkedHashSet<String>();
 
   void trimToPages(int maxPages) {
     var guard = 0;
     while (_uiCache.length > maxPages && _uiLru.isNotEmpty && guard++ < 4096) {
-      final oldest = _uiLru.removeAt(0);
+      final oldest = _uiLru.first;
+      _uiLru.remove(oldest);
       final removed = _uiCache.remove(oldest);
       if (removed == null) continue;
       final s = _uiSize.remove(oldest);
@@ -478,22 +548,151 @@ class ImageCacheManager {
     }
   }
 
+  /// 解码闸门：同时最多 N 页在解码。
+  ///
+  /// 滑动时一屏会同时创建多页，各自都要整图解码；
+  /// 不限并发会让 CPU 打满、单页耗时成倍上升（实测 400ms→5s）。
+  static const int _maxDecodeConcurrent = 2;
+  static int _decoding = 0;
+  static final List<Completer<void>> _decodeQueue = [];
+
+  static Future<void> _acquireDecode() async {
+    if (_decoding < _maxDecodeConcurrent) {
+      _decoding++;
+      return;
+    }
+    final c = Completer<void>();
+    _decodeQueue.add(c);
+    await c.future;
+  }
+
+  static void _releaseDecode() {
+    if (_decodeQueue.isNotEmpty) {
+      final c = _decodeQueue.removeAt(0);
+      if (!c.isCompleted) c.complete();
+      return;
+    }
+    if (_decoding > 0) _decoding--;
+  }
+
   static Future<ui.Image?> decodeScaled(
     Uint8List bytes, {
     int? targetWidth,
   }) async {
-    if (targetWidth == null || targetWidth <= 0) {
-      return decode(bytes);
-    }
+    await _acquireDecode();
     try {
-      final codec = await ui.instantiateImageCodec(
-        bytes,
-        targetWidth: targetWidth,
-      );
+      if (targetWidth == null || targetWidth <= 0) {
+        return await decode(bytes);
+      }
+      try {
+        final codec = await ui.instantiateImageCodec(
+          bytes,
+          targetWidth: targetWidth,
+        );
+        final frame = await codec.getNextFrame();
+        return frame.image;
+      } catch (_) {
+        return await decode(bytes);
+      }
+    } finally {
+      _releaseDecode();
+    }
+  }
+
+  /// GPU 路径还原分块，再缩放到目标宽度。
+  ///
+  /// 关键：**必须按原尺寸拼块，最后才缩放**。
+  /// 官方分块边界是相对原始像素计算的（h ~/ segments），
+  /// 若先缩到 targetWidth 再按缩放后的高度切分，每条边界都会偏移，
+  /// 表现为整页布满均匀的细横线。
+  static Future<ui.Image?> unscrambleImage({
+    required Uint8List bytes,
+    required int segments,
+    required int targetWidth,
+    String? persistUrl,
+  }) async {
+    ui.Image? src;
+    try {
+      // 先按原始尺寸解码，保证 h 是官方算法看到的高度
+      final codec = await ui.instantiateImageCodec(bytes);
       final frame = await codec.getNextFrame();
-      return frame.image;
+      src = frame.image;
+
+      if (segments <= 1 || src.height < segments) return src;
+
+      final w = src.width;
+      final h = src.height;
+      final u = h % segments;
+      final baseH = h ~/ segments;
+
+      // 拼块 + 缩放合并成一次渲染。
+      //
+      // 之前是「按原尺寸拼 → toImage → 再缩一次 → toImage」，
+      // 两次全图渲染、两次纹理分配。这里直接把源矩形的分块边界
+      // 乘上缩放比画进目标尺寸的画布，只渲染一次。
+      final scale = (targetWidth > 0 && w > targetWidth)
+          ? targetWidth / w
+          : 1.0;
+      final outW = (w * scale).round();
+      final outH = (h * scale).round();
+
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.scale(scale);
+      for (var f = 0; f < segments; f++) {
+        var bh = baseH;
+        var py = baseH * f;
+        final y = h - baseH * (f + 1) - u;
+        if (f == 0) {
+          bh += u;
+        } else {
+          py += u;
+        }
+        if (bh <= 0) continue;
+        final pyEnd = f == segments - 1 ? h : py + bh;
+        final dh = pyEnd - py;
+        if (dh <= 0) continue;
+        final sh = dh > (h - y) ? (h - y) : dh;
+        if (sh <= 0) continue;
+        canvas.drawImageRect(
+          src,
+          Rect.fromLTWH(0, y.toDouble(), w.toDouble(), sh.toDouble()),
+          Rect.fromLTWH(0, py.toDouble(), w.toDouble(), dh.toDouble()),
+          Paint()..filterQuality = FilterQuality.none,
+        );
+      }
+      final picture = recorder.endRecording();
+      final out = await picture.toImage(outW, outH);
+      picture.dispose();
+
+      if (persistUrl != null && persistUrl.isNotEmpty) {
+        try {
+          final bd = await out.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          );
+          if (bd != null) {
+            final jpg = await ImageWorker.instance.encodeRgba(
+              rgba: bd.buffer.asUint8List(),
+              width: out.width,
+              height: out.height,
+              quality: 88,
+            );
+            if (jpg != null) {
+              await instance.persistBytes(
+                persistUrl,
+                jpg,
+                overwrite: true,
+                ready: true,
+              );
+            }
+          }
+        } catch (_) {}
+      }
+      return out;
     } catch (_) {
-      return decode(bytes);
+      return null;
+    } finally {
+      src?.dispose();
     }
   }
 
@@ -527,6 +726,7 @@ class ImageCacheManager {
     int? targetWidth,
     int budgetPages = 12,
     bool Function()? shouldCancel,
+    int Function(String url)? segmentsOf,
   }) async {
     final lo = from < 0 ? 0 : from;
     final hi = to > urls.length ? urls.length : to;
@@ -539,11 +739,26 @@ class ImageCacheManager {
       if (getUiSync(url) != null) continue;
       final cached = await readDiskTagged(url);
       if (cached == null || cached.bytes.isEmpty) continue;
-      if (!cached.ready) continue;
-      final img = await decodeScaled(
-        cached.bytes,
-        targetWidth: targetWidth,
-      );
+      // 顺带把字节留在内存：预热已经花了读盘成本，
+      // 不留下的话滑到该页时还要再读一遍（22~43ms）。
+      // 预读暂不启用（实测反而更卡，疑似内存压力）
+      // 未还原的页也要预热：跳过它们等于预热形同虚设，
+      // 滑到那些页时仍要现算 55~160ms。
+      ui.Image? img;
+      if (cached.ready) {
+        img = await decodeScaled(cached.bytes, targetWidth: targetWidth);
+      } else if (segmentsOf != null) {
+        final seg = segmentsOf(url);
+        if (seg > 1) {
+          img = await unscrambleImage(
+            bytes: cached.bytes,
+            segments: seg,
+            targetWidth: targetWidth ?? 0,
+          );
+        } else {
+          img = await decodeScaled(cached.bytes, targetWidth: targetWidth);
+        }
+      }
       if (img != null) {
         putUi(url, img);
         n++;
